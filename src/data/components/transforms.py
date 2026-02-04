@@ -64,16 +64,7 @@ def ycbcr_to_rgb(y: Tensor, uv: Tensor) -> Tensor:
     if len(y.shape) != len(uv.shape):
         raise Exception("y and uv shape length should be the same")
 
-    shape_length = len(y.shape)
-    if shape_length == 3:
-        channel_index = 0
-    elif shape_length == 4:
-        channel_index = 1
-    else:
-        raise Exception("y shape should be 1xhxw or bx1xhxw")
-
-    if uv.shape[channel_index] != 2:
-        raise Exception("uv channel should be 2")
+    channel_index = uv.shape.index(2, 1)
 
     cb, cr = torch.split(uv, 1, dim=channel_index)
 

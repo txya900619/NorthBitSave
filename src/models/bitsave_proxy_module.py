@@ -1,6 +1,7 @@
 from typing import Tuple
 
 import torch
+import wandb
 from einops import rearrange
 from lightning import LightningModule
 from torch import Tensor
@@ -8,6 +9,7 @@ from torchmetrics import MeanMetric, MinMetric
 from torchvision.transforms.v2 import Compose
 
 from src.data.components.transforms import rgb_to_ycbcr
+from src.models.components.JPEG_proxy.encode_decode_intra import EncodeDecodeIntra
 
 
 def to_255(x: Tensor) -> Tensor:
@@ -31,11 +33,12 @@ class BitSaveLitModule(LightningModule):
     def __init__(
         self,
         net: torch.nn.Module,
-        proxy: torch.nn.Module,
         augmentation: Compose,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler,
         rate_weight: float,
+        un_compress_weight: float,
+        proxy: torch.nn.Module = None,
         # lambda1: float = 10.0,
         # lambda2: float = 0.1,
     ):
@@ -45,11 +48,15 @@ class BitSaveLitModule(LightningModule):
         # also ensures init params will be stored in ckpt
         self.save_hyperparameters(logger=False)
 
+        if proxy is None:
+            proxy = EncodeDecodeIntra()
+
         self.net = net
         self.proxy = proxy
         self.augmentation = augmentation
 
         self.rate_weight = rate_weight
+        self.un_compress_weight = un_compress_weight
 
         # loss function
         self.l1_loss = torch.nn.L1Loss()
@@ -105,12 +112,12 @@ class BitSaveLitModule(LightningModule):
 
         l1_loss = self.l1_loss(compressed_y, original_y)
         un_compressed_l1_loss = self.l1_loss(processed_y, original_y)
-        loss = l1_loss + self.rate_weight * rate
-        return loss, l1_loss, un_compressed_l1_loss, rate
+        loss = l1_loss + self.rate_weight * rate + self.un_compress_weight * un_compressed_l1_loss
+        return loss, l1_loss, un_compressed_l1_loss, rate, compressed_y
 
     def training_step(self, batch: Tensor, batch_idx: int):
         batch = self.process_batch(batch)
-        loss, l1_loss, un_compressed_l1_loss, rate = self.model_step(batch)
+        loss, l1_loss, un_compressed_l1_loss, rate, _ = self.model_step(batch)
 
         # update and log metrics
         self.train_loss(loss)
@@ -141,7 +148,7 @@ class BitSaveLitModule(LightningModule):
 
     def validation_step(self, batch: Tuple[Tensor, Tensor, Tensor, Tensor], batch_idx: int):
         batch = self.process_batch(batch)
-        loss, l1_loss, un_compressed_l1_loss, rate = self.model_step(batch)
+        loss, l1_loss, un_compressed_l1_loss, rate, compressed_y = self.model_step(batch)
 
         # update and log metrics
         self.val_loss(loss)
@@ -164,6 +171,16 @@ class BitSaveLitModule(LightningModule):
             prog_bar=False,
         )
 
+        if batch_idx == 0:
+            self.logger.experiment.log(
+                {
+                    "val/y": [
+                        wandb.Image(batch[:10, ...], caption="Original Y"),
+                        wandb.Image(compressed_y[:10, ...], caption="Compressed Y"),
+                    ]
+                }
+            )
+
     def on_validation_epoch_end(self):
         loss = self.val_loss.compute()  # get current val acc
         self.val_loss_best(loss)  # update best so far val acc
@@ -173,7 +190,7 @@ class BitSaveLitModule(LightningModule):
 
     def test_step(self, batch: Tuple[Tensor, Tensor, Tensor, Tensor], batch_idx: int):
         batch = self.process_batch(batch)
-        loss, _, _, _ = self.model_step(batch)
+        loss, _, _, _, _ = self.model_step(batch)
 
         # update and log metrics
         self.test_loss(loss)
@@ -196,7 +213,7 @@ class BitSaveLitModule(LightningModule):
                 "optimizer": optimizer,
                 "lr_scheduler": {
                     "scheduler": scheduler,
-                    "monitor": "val/loss",
+                    "monitor": "val/un_compressed_l1_loss",
                     "interval": "epoch",
                     "frequency": 1,
                 },

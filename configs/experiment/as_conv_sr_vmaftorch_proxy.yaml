@@ -1,0 +1,50 @@
+# @package _global_
+
+# to execute this experiment run:
+# python train.py experiment=example
+
+defaults:
+  - override /trainer: ddp
+  - override /data: vimeo_y_uv
+  - override /model: AsConvSR_vmaftorch_proxy_schedule_free
+
+# all parameters below will be merged with parameters from default configurations set above
+# this allows you to overwrite only specified parameters
+
+# tags: ["mnist", "simple_dense_net"]
+
+seed: 2077
+
+trainer:
+  min_epochs: 30
+  max_epochs: 30
+  log_every_n_steps: 5
+  num_sanity_val_steps: 0
+  strategy: ddp_find_unused_parameters_true
+  gradient_clip_val: 5.0
+
+model:
+  vmaf_weight: 0.01
+  rate_weight: 1.0
+  un_compressed_weight: 5
+  proxy:
+    qstep_init: 3.0 # 7.0710678118654755 # sqrt(rate_weight)
+  optimizer:
+    lr: 0.001
+  net:
+    global_residual: false
+
+data:
+  batch_size: 128
+  # seed: ${seed}
+
+callbacks:
+  early_stopping:
+    monitor: "val/l1_loss"
+  model_checkpoint:
+    monitor: "val/vmaf"
+    mode: max
+
+logger:
+  wandb:
+    project: "with_FVC_stage1"

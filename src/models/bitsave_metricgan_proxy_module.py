@@ -103,8 +103,6 @@ class BitSaveLitModule(LightningModule):
         augmentation: Compose,
         optimizer_g: torch.optim.Optimizer,
         optimizer_d: torch.optim.Optimizer,
-        scheduler_g: torch.optim.lr_scheduler,
-        scheduler_d: torch.optim.lr_scheduler,
         proxy: torch.nn.Module = None,
         gan_loss_weight: float = 0.01,
         rate_weight: float = 0.01,
@@ -241,6 +239,11 @@ class BitSaveLitModule(LightningModule):
 
         return total_loss, l1_loss, adversarial_loss, un_compress_l1_loss
 
+    def on_train_epoch_start(self):
+        optimizer_g, optimizer_d = self.optimizers()
+        optimizer_g.train()
+        optimizer_d.train()
+
     def training_step(self, batch: Tensor, batch_idx: int):
         optimizer_g, optimizer_d = self.optimizers()
 
@@ -298,6 +301,11 @@ class BitSaveLitModule(LightningModule):
     def on_train_epoch_end(self):
         pass
 
+    def on_validation_epoch_start(self):
+        optimizer_g, optimizer_d = self.optimizers()
+        optimizer_g.eval()
+        optimizer_d.eval()
+
     def validation_step(self, batch: Tensor, batch_idx: int):
         original_y = self.process_batch(batch)
         (
@@ -336,11 +344,6 @@ class BitSaveLitModule(LightningModule):
             )
 
     def on_validation_epoch_end(self):
-        un_compress_l1_loss = self.val_g_un_compress_l1_loss.compute()
-        scheduler_g, scheduler_d = self.lr_schedulers()
-        scheduler_g.step(un_compress_l1_loss)
-        scheduler_d.step(un_compress_l1_loss)
-
         compressed_vmaf = self.val_compressed_vmaf.compute()  # get current val acc
         self.val_compressed_vmaf_best(compressed_vmaf)  # update best so far val acc
         # log `val_acc_best` as a value through `.compute()` method, instead of as a metric object
@@ -392,10 +395,8 @@ class BitSaveLitModule(LightningModule):
             params=chain(self.generator.parameters(), self.proxy.parameters())
         )
         optimizer_d = self.hparams.optimizer_d(params=self.discriminator.parameters())
-        scheduler_g = self.hparams.scheduler_g(optimizer=optimizer_g)
-        scheduler_d = self.hparams.scheduler_d(optimizer=optimizer_d)
 
-        return [optimizer_g, optimizer_d], [scheduler_g, scheduler_d]
+        return [optimizer_g, optimizer_d]
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ output_dir: ${hydra:runtime.output_dir}
 
 # path to working directory
 work_dir: ${hydra:runtime.cwd}
-DIV2K_dir: ${oc.env:DIV2K_DIR}
+DIV2K_train_dir: ${oc.env:DIV2K_TRAIN_DIR}
+DIV2K_valid_dir: ${oc.env:DIV2K_VALID_DIR}
 flickr2K_dir: ${oc.env:FLICKR2K_DIR}
 vimeo_dir: ${oc.env:VIMEO_DIR}

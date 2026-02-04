@@ -21,8 +21,42 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from torch import nn
+from torchvision.transforms.functional import InterpolationMode, resize
 
-from src.models.components.JPEG_proxy.jpeg_proxy import JpegProxy, differentiable_round
+from src.models.components.JPEG_proxy.jpeg_proxy import (
+    JpegProxy,
+    differentiable_round,
+    pad_spatially_to_multiple_of_bsize,
+)
+
+
+def convert_444_to_420(
+    inputs: torch.Tensor,
+    interpolation: InterpolationMode = InterpolationMode.BILINEAR,
+) -> torch.Tensor:
+    """Converts a 444 tensor to 420 by downsampling the chroma channels.
+
+    Args:
+      inputs: Tensor of size [b, n, m, c] or [b, f, n, m, c] where b is batch
+        size, f is the number of frames in a video clip, [n, m] is the image/frame
+        shape, and c is the number of channels. When input rank is 4 inputs is a
+        batch of images. When input rank is 5 inputs is a batch of video clips.
+      method: Desired chroma resizing method. Using bilinear will result in the
+        center pixel.
+
+    Returns:
+      outputs: Tensor of the same size as inputs where chroma channels have been
+      downsampled.
+    """
+    outputs_chroma = inputs.reshape(-1, *inputs.shape[-3:])[..., 1:]
+    new_size = [outputs_chroma.shape[1] // 2, outputs_chroma.shape[2] // 2]
+    # Downsample chroma.
+    outputs_chroma = resize(outputs_chroma, new_size, interpolation=interpolation, antialias=True)
+    num_chroma_channels = inputs.shape[-1] - 1
+    outputs_chroma = F.pad(outputs_chroma, (0, 0, 0, new_size[1], 0, new_size[0]), value=0)
+    outputs_chroma = outputs_chroma.reshape(*inputs.shape[:-1], num_chroma_channels)
+
+    return torch.concat([inputs[..., 0:1], outputs_chroma], dim=-1)
 
 
 def _encode_decode_with_jpeg(
@@ -95,7 +129,7 @@ class EncodeDecodeIntra(nn.Module):
         qstep_init: float = 1.0,
         train_qstep: bool = True,
         min_qstep: float = 0.0,
-        jpeg_clip_to_0_255: bool = True,
+        jpeg_clip_to_image_max: bool = True,
         downsample_chroma: bool = False,
     ):
         """Constructor.
@@ -111,8 +145,8 @@ class EncodeDecodeIntra(nn.Module):
             INTRA and INTER.
           min_qstep: Minimum value which qstep should be greater than. Set to 1 to
             reflect for some practical codecs that cannot go below integer values.
-          jpeg_clip_to_0_255: True if jpeg proxy should clip the final output to [0,
-            255]. Set to False when handling INTER frames.
+          jpeg_clip_to_image_max: True if jpeg proxy should clip the final output to
+            [0, image_max]. Set to False when handling INTER frames.
         """
         super().__init__()
 
@@ -128,7 +162,7 @@ class EncodeDecodeIntra(nn.Module):
             torch.tensor(min_qstep, dtype=torch.float32), requires_grad=False
         )
 
-        self.clip_to_0_255 = jpeg_clip_to_0_255
+        self.clip_to_image_max = jpeg_clip_to_image_max
 
         def _quantizer_fn(x: torch.Tensor) -> torch.Tensor:
             """Implements quantize-dequantize with the trainable qstep."""
@@ -143,7 +177,7 @@ class EncodeDecodeIntra(nn.Module):
 
         self._jpeg_layer = JpegProxy(
             downsample_chroma=downsample_chroma,
-            clip_to_0_255=self.clip_to_0_255,
+            clip_to_image_max=self.clip_to_image_max,
         )
 
         # Workaround thread-unsafe PIL library by calling init in main thread.
@@ -207,11 +241,17 @@ class EncodeDecodeIntra(nn.Module):
 
         def encode_decode_inputs_with_jpeg() -> Tuple[torch.Tensor, torch.Tensor]:
             """Encodes then decodes the three_channel_inputs using actual jpeg."""
+            if self.run_jpeg_one_channel_at_a_time:
+                # 420 is a meaningless option for the jpeg binary here.
+                use_420 = False
+            else:
+                use_420 = self.downsample_chroma
+
             jpeg_decoded, jpeg_rate = _encode_decode_with_jpeg(
                 three_channel_inputs.detach().cpu().numpy(),
                 self._positive_qstep().detach().cpu().numpy(),
                 self.run_jpeg_one_channel_at_a_time,
-                self.downsample_chroma,
+                use_420,
             )
 
             # jpeg_decoded.set_shape(three_channel_inputs.shape)
@@ -249,7 +289,9 @@ class EncodeDecodeIntra(nn.Module):
 
         return num_nonzero_dct_coeffs * line_weights
 
-    def _encode_decode_jpeg(self, inputs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _encode_decode_jpeg(
+        self, inputs: torch.Tensor, image_max
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Encodes then decodes the input using JPEG.
 
         Args:
@@ -292,6 +334,17 @@ class EncodeDecodeIntra(nn.Module):
             dequantized = dequantized_three_channels
 
         if self.use_jpeg_rate_model:
+            conversion_to_420_needed = (
+                self.run_jpeg_one_channel_at_a_time and self.downsample_chroma
+            )
+            if conversion_to_420_needed:
+                # Ensure that the input size is a multiple of 2.
+                rate_inputs = pad_spatially_to_multiple_of_bsize(three_channel_inputs, bsize=2)
+                rate_inputs = convert_444_to_420(rate_inputs)
+            else:
+                rate_inputs = three_channel_inputs
+            scale = 255.0 / image_max
+            rate_inputs = rate_inputs * scale
             rate = self._rate_proxy_jpeg(three_channel_inputs, dequantized_dct_coeffs)
         else:
             gauss_rate = torch.zeros(inputs.shape[0])
@@ -302,7 +355,10 @@ class EncodeDecodeIntra(nn.Module):
         return dequantized, rate
 
     def forward(
-        self, inputs: torch.Tensor, input_qstep: Optional[torch.Tensor] = None
+        self,
+        inputs: torch.Tensor,
+        input_qstep: Optional[torch.Tensor] = None,
+        image_max: float = 255.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Encodes then decodes the input.
 
@@ -324,7 +380,7 @@ class EncodeDecodeIntra(nn.Module):
             self.qstep = input_qstep
 
         if inputs.shape[-1] <= 3:
-            return self._encode_decode_jpeg(inputs)
+            return self._encode_decode_jpeg(inputs, image_max)
 
         # JPEG layer handles at most three channels. Run three channels at a time.
         # (i) Run first three channels to initialize the return tensors.
@@ -333,15 +389,16 @@ class EncodeDecodeIntra(nn.Module):
         size[-1] = 3
         begin = np.zeros_like(size, dtype=np.int32)
         dequantized, rate = dequantized, rate = self._encode_decode_jpeg(
-            inputs[:, :, :, begin[-1] : size[-1]].contiguous()
+            inputs[:, :, :, begin[-1] : size[-1]].contiguous(), image_max=image_max
         )
 
         # (ii) Run three channels at a time and update.
-        for i in range(3, limit, 3):
-            begin[-1] = i
+        for _ in range(3, limit, 3):
+            begin[-1] = 3
             size[-1] = np.minimum(limit - begin[-1], 3)
             dequantized_loop, rate_loop = self._encode_decode_jpeg(
-                inputs[:, :, :, begin[-1] : begin[-1] + size[-1]].contiguous()
+                inputs[:, :, :, begin[-1] : begin[-1] + size[-1]].contiguous(),
+                image_max=image_max,
             )
 
             # Update the return variables

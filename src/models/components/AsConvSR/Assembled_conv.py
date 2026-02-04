@@ -122,6 +122,13 @@ class AssembledBlock(nn.Module):
                 torch.randn(E, out_channels), requires_grad=True
             )  # E, out_channels
 
+        # self._initialize_weights()
+
+    # def _initialize_weights(self):
+    #     for m in self.parameters(recurse=False):
+    #         if isinstance(m, nn.Parameter):
+    #             nn.init.kaiming_normal_(m, mode="fan_out", nonlinearity="relu")
+
     def forward(self, x: Tensor):
         bs, in_channels, h, w = x.shape
         coeff = self.control_module(x)  # bs, out_channels, E
@@ -130,38 +137,6 @@ class AssembledBlock(nn.Module):
         weight3 = rearrange(self.weight3, "e oc ic k1 k2 -> e oc (ic k1 k2)")
 
         x = rearrange(x, "b ic h w -> () (b ic) h w")  # 1, bs * in_channels, h, w
-
-        aggregate_weight1 = torch.zeros(
-            bs,
-            self.out_channels,
-            self.in_channels // self.groups,
-            self.kernel_size,
-            self.kernel_size,
-        ).to(
-            x.device
-        )  # bs, out_channels, in_channels // groups, k, k
-        aggregate_weight2 = torch.zeros(
-            bs,
-            self.out_channels,
-            self.out_channels // self.groups,
-            self.kernel_size,
-            self.kernel_size,
-        ).to(
-            x.device
-        )  # bs, out_channels, in_channels // groups, k, k
-        aggregate_weight3 = torch.zeros(
-            bs,
-            self.out_channels,
-            self.out_channels // self.groups,
-            self.kernel_size,
-            self.kernel_size,
-        ).to(
-            x.device
-        )  # bs, out_channels, in_channels // groups, k, k
-        if self.bias:
-            aggregate_bias1 = torch.zeros(bs, self.out_channels).to(x.device)  # bs, out_channels
-            aggregate_bias2 = torch.zeros(bs, self.out_channels).to(x.device)  # bs, out_channels
-            aggregate_bias3 = torch.zeros(bs, self.out_channels).to(x.device)  # bs, out_channels
 
         # use einsum instead of for loop to speed up backpropagation
         aggregate_weight1 = torch.einsum("bce,ech->bch", coeff, weight1)

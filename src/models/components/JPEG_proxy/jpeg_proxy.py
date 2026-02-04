@@ -14,7 +14,7 @@
 r"""Jpeg proxy that emulates intra compression with jpeg."""
 
 import itertools
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -39,6 +39,30 @@ from torchvision.transforms.functional import InterpolationMode, resize
 #     return patches
 
 
+def pad_spatially_to_multiple_of_bsize(
+    inputs: torch.Tensor, bsize: int, mode: str = "replicate"
+) -> torch.Tensor:
+    """Pads a tensor spatially to a multiple of bsize.
+
+    Args:
+    inputs: Tensor of size [b, n, m, c] where b is batch size, [n, m] is the
+        image shape, and c is the number of channels.
+    bsize: Desired pad multiple.
+    mode: Padding mode.
+
+    Returns:
+    outputs: Tensor of size [b, n', m', c] where n' (n' >= n) and m' (m' >= m)
+    are multiples of bsize.
+    """
+    height, width = inputs.shape[1:3]
+    pad_height = ((height - 1) // bsize + 1) * bsize - height
+    pad_width = ((width - 1) // bsize + 1) * bsize - width
+    if pad_height or pad_width:
+        return F.pad(inputs, (0, 0, 0, pad_width, 0, pad_height), mode=mode)
+
+    return inputs
+
+
 def differentiable_round(x: torch.Tensor) -> torch.Tensor:
     return x + x.round().detach() - x.detach()
 
@@ -52,7 +76,7 @@ class JpegProxy(nn.Module):
     def __init__(
         self,
         downsample_chroma: bool,
-        clip_to_0_255: bool,
+        clip_to_image_max: bool,
         dct_size: int = 8,
     ):  # pytype: disable=annotation-type-mismatch
         """Constructor.
@@ -65,7 +89,8 @@ class JpegProxy(nn.Module):
           downsample_chroma: Whether to downsample chroma channels. Downsampling is
             bilinear, upsampling is nearest neighbor.
           dct_size: Size of the core 1D DCT transform.
-          clip_to_0_255: True if final output should be clipped to [0, 255].
+          clip_to_image_max: True if final output should be clipped to [0,
+            image_max].
         """
         super().__init__()
 
@@ -74,7 +99,7 @@ class JpegProxy(nn.Module):
         self.chroma_quantization_table = nn.Parameter(
             torch.ones(dct_size**2), requires_grad=False
         )
-        self.clip_to_0_255 = clip_to_0_255
+        self.clip_to_image_max = clip_to_image_max
 
         self.dct_size = dct_size
         self.dct_2d_mat = nn.Parameter(self._construct_dct_2d(self.dct_size), requires_grad=False)
@@ -110,7 +135,7 @@ class JpegProxy(nn.Module):
         image_patches = image_channel.unfold(1, self.dct_size, self.dct_size).unfold(
             2, self.dct_size, self.dct_size
         )
-        image_patches = rearrange(image_patches, "b bh bw c dct1 dct2 -> b bh bw (c dct1 dct2)")
+        image_patches = rearrange(image_patches, "b bh bw c dct1 dct2 -> b bh bw (dct1 dct2 c)")
         # image_patches = image_patches.view(
         #     image_patches.size(0), image_patches.size(1), image_patches.size(2), -1
         # )
@@ -140,6 +165,7 @@ class JpegProxy(nn.Module):
         self,
         image: torch.Tensor,
         rounding_fn=differentiable_round,
+        image_max: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Compresses and decompresses input an image similar to JPEG.
 
@@ -165,20 +191,17 @@ class JpegProxy(nn.Module):
         assert image.dim() >= 4
         assert image.shape[-1] == 3
         height, width = image.shape[1:3]
+        if image_max is None:
+            image_max = 255.0
 
         # Pad to a multiple of dct_size (or 2 * dct_size if downsampling chroma.)
         pad_multiple = 2 * self.dct_size if self.downsample_chroma else self.dct_size
-        pad_height = ((height - 1) // pad_multiple + 1) * pad_multiple - height
-        pad_width = ((width - 1) // pad_multiple + 1) * pad_multiple - width
-        if pad_height or pad_width:
-            image = F.pad(image, (0, 0, 0, pad_width, 0, pad_height), mode="replicate")
+        image = pad_spatially_to_multiple_of_bsize(image, pad_multiple, mode="replicate")
+        padded_height, padded_width = image.shape[1:3]
 
         # Encode-Decode
-
         downsample = [False, self.downsample_chroma, self.downsample_chroma]
         dct_keys = ["y", "u", "v"]
-        padded_height = height + pad_height
-        padded_width = width + pad_width
         decoded_image = []
 
         quantized_dct_coeffs = {}
@@ -216,6 +239,6 @@ class JpegProxy(nn.Module):
 
         # Back to original size.
         decoded_image = decoded_image[:, :height, :width, :]
-        if self.clip_to_0_255:
-            decoded_image = torch.clip(decoded_image, 0.0, 255.0)
+        if self.clip_to_image_max:
+            decoded_image = torch.clip(decoded_image, 0.0, image_max)
         return decoded_image, quantized_dct_coeffs

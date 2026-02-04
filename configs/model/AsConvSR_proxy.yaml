@@ -39,3 +39,4 @@ augmentation:
       scale: true
 
 rate_weight: 30
+un_compress_weight: 1

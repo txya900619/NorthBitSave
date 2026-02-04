@@ -16,16 +16,20 @@ defaults:
 seed: 2077
 
 trainer:
-  min_epochs: 20
+  min_epochs: 50
   max_epochs: 50
   log_every_n_steps: 5
   num_sanity_val_steps: 0
   strategy: ddp_find_unused_parameters_true
+  gradient_clip_val: 5.0
 
 model:
-  rate_weight: 30.0
+  rate_weight: 3
+  un_compress_weight: 0.0
   proxy:
-    qstep_init: 7.0710678118654755 # sqrt(rate_weight)
+    qstep_init: 1.7320508075688772935274463415059 # sqrt(rate_weight)
+  optimizer:
+    lr: 0.002
 
 data:
   batch_size: 64

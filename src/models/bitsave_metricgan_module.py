@@ -79,6 +79,7 @@ class BitSaveLitModule(LightningModule):
         - Prediction Loop (predict_step)
         - Optimizers and LR Schedulers (configure_optimizers)
 
+
     Docs:
         https://lightning.ai/docs/pytorch/latest/common/lightning_module.html
     """
@@ -175,9 +176,7 @@ class BitSaveLitModule(LightningModule):
             Tensor: The total loss, L1 loss, and adversarial loss.
         """
         l1_loss = self.l1_loss(generated_y, original_y)
-        generated_est_score = self.discriminator(
-            torch.cat([generated_y.detach(), original_y], dim=1)
-        )
+        generated_est_score = self.discriminator(torch.cat([generated_y, original_y], dim=1))
         generated_targe_score = torch.ones_like(generated_est_score)
         adversarial_loss = self.l1_loss(generated_est_score, generated_targe_score)
         total_loss = l1_loss + adversarial_loss * self.gamma
